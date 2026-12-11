@@ -12,6 +12,33 @@ import {
 } from "discord.js";
 import fs from "fs";
 
+// 登録地域の照合にはサーバー秘密鍵によるHMACを使う。
+// 未設定のまま旧方式へフォールバックするとプライバシー保護が崩れるため、
+// 設定が無い・短すぎる場合は起動を止める。
+const AREA_HASH_SECRET = process.env.AREA_HASH_SECRET;
+if (!AREA_HASH_SECRET || AREA_HASH_SECRET.length < 32) {
+  console.error(
+    "[起動エラー] AREA_HASH_SECRET が未設定か短すぎます（32文字以上）。" +
+      ".env に十分に長いランダム文字列を設定してください。",
+  );
+  process.exit(1);
+}
+
+function locationHash(userId, code) {
+  return crypto
+    .createHmac("sha256", AREA_HASH_SECRET)
+    .update(`${userId}:${code}`)
+    .digest("hex");
+}
+
+// 旧方式（移行判定専用。新規登録・照合には使わない）
+function legacyLocationHash(userId, code) {
+  return crypto
+    .createHash("sha256")
+    .update(userId + code)
+    .digest("hex");
+}
+
 if (!fs.existsSync("/app/dist")) {
   fs.mkdirSync("/app/dist", { recursive: true });
 }
@@ -107,6 +134,18 @@ db.prepare(
 ).run();
 db.prepare(
   `
+    CREATE TABLE IF NOT EXISTS event_notifications (
+        channel_id TEXT NOT NULL,
+        event_key TEXT NOT NULL,
+        region_severities TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'notified',
+        notified_at TEXT NOT NULL,
+        PRIMARY KEY (channel_id, event_key)
+    )
+`,
+).run();
+db.prepare(
+  `
     CREATE TABLE IF NOT EXISTS channel_settings (
         channel_id TEXT,
         info_type TEXT,
@@ -140,6 +179,16 @@ app.post("/api/jma-trigger", async (req, res) => {
   console.log("------------------------------------------");
   console.log(JSON.stringify(data, null, 2));
   console.log("==========================================");
+  // 古いイベント記録を掃除する（30日より前）
+  db.prepare(
+    "DELETE FROM event_notifications WHERE notified_at < ?",
+  ).run(new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString());
+
+  if (isCancellation(data)) {
+    await handleCancellation(data);
+    return res.status(200).json({ success: true, cancelled: true });
+  }
+
   const settings = db
     .prepare("SELECT * FROM channel_settings WHERE info_type = ?")
     .all(data.type);
@@ -147,6 +196,7 @@ app.post("/api/jma-trigger", async (req, res) => {
   for (const setting of settings) {
     let shouldNotify = false;
     let targetUserIds = [];
+    let activeRegionsForEvent = [];
 
     if (data.type === "earthquake") {
       const minIntRequired = intensityValues[setting.min_condition] || 4;
@@ -159,13 +209,11 @@ app.post("/api/jma-trigger", async (req, res) => {
         const activeRegions = data.regions.filter(
           (r) => (intensityValues[r.maxInt] || 0) >= minIntRequired,
         );
+        activeRegionsForEvent = activeRegions;
 
         for (const user of users) {
           for (const region of activeRegions) {
-            const testHash = crypto
-              .createHash("sha256")
-              .update(user.user_id + region.code)
-              .digest("hex");
+            const testHash = locationHash(user.user_id, region.code);
             if (user.location_hash === testHash) {
               if (!targetUserIds.includes(user.user_id)) {
                 targetUserIds.push(user.user_id);
@@ -182,6 +230,7 @@ app.post("/api/jma-trigger", async (req, res) => {
       const userCondition = setting.min_condition;
 
       const activeRegions = data.regions.filter((r) => {
+        if (r.kindStatus === "解除") return false;
         if (r.status.includes("竜巻注意情報")) return true;
         if (userCondition === "特別警報") {
           return r.status.includes("特別警報");
@@ -194,6 +243,7 @@ app.post("/api/jma-trigger", async (req, res) => {
         return r.status.includes("注意報") || r.status.includes("警報") || r.status.includes("特別警報");
       });
 
+      activeRegionsForEvent = activeRegions;
       if (activeRegions.length > 0) {
         const users = db
           .prepare("SELECT user_id, location_hash FROM users")
@@ -201,10 +251,7 @@ app.post("/api/jma-trigger", async (req, res) => {
 
         for (const user of users) {
           for (const region of activeRegions) {
-            const testHash = crypto
-              .createHash("sha256")
-              .update(user.user_id + region.code)
-              .digest("hex");
+            const testHash = locationHash(user.user_id, region.code);
 
             if (user.location_hash === testHash) {
               if (!targetUserIds.includes(user.user_id)) {
@@ -218,6 +265,43 @@ app.post("/api/jma-trigger", async (req, res) => {
     }
 
     if (shouldNotify) {
+      // 同一イベント（EventID）の続報・継続では再通知しない。
+      // ただし対象地域が増えた、または深刻度が上がった場合は再通知する。
+      const eventKey = eventKeyOf(data);
+      const currentSeverities = {};
+      for (const region of activeRegionsForEvent) {
+        const code = String(region.code);
+        currentSeverities[code] = Math.max(
+          currentSeverities[code] ?? 0,
+          regionSeverity(data, region),
+        );
+      }
+      if (eventKey) {
+        const previous = db
+          .prepare(
+            "SELECT region_severities, status FROM event_notifications WHERE channel_id = ? AND event_key = ?",
+          )
+          .get(setting.channel_id, eventKey);
+        if (previous && previous.status === "notified") {
+          let previousSeverities = {};
+          try {
+            previousSeverities = JSON.parse(previous.region_severities);
+          } catch {
+            previousSeverities = {};
+          }
+          const escalated = Object.entries(currentSeverities).some(
+            ([code, severity]) =>
+              !(code in previousSeverities) ||
+              severity > previousSeverities[code],
+          );
+          if (!escalated) {
+            console.log(
+              `[抑制] 同一イベントの続報のため通知しません: ${eventKey} -> ${setting.channel_id}`,
+            );
+            continue;
+          }
+        }
+      }
       try {
         const channel = await client.channels.fetch(setting.channel_id);
         if (channel) {
@@ -235,6 +319,21 @@ app.post("/api/jma-trigger", async (req, res) => {
           };
 
           await channel.send({ embeds: [embed] });
+          if (eventKey) {
+            db.prepare(
+              `INSERT INTO event_notifications (channel_id, event_key, region_severities, status, notified_at)
+               VALUES (?, ?, ?, 'notified', ?)
+               ON CONFLICT(channel_id, event_key) DO UPDATE SET
+                 region_severities = excluded.region_severities,
+                 status = 'notified',
+                 notified_at = excluded.notified_at`,
+            ).run(
+              setting.channel_id,
+              eventKey,
+              JSON.stringify(currentSeverities),
+              new Date().toISOString(),
+            );
+          }
         }
       } catch (err) {
         console.error(
@@ -284,15 +383,12 @@ client.on("interactionCreate", async (interaction) => {
           "INSERT INTO users (user_id, location_hash) VALUES (?, ?)",
         );
         for (const code of jmaCodes) {
-          const hash = crypto
-            .createHash("sha256")
-            .update(userId + code)
-            .digest("hex");
+          const hash = locationHash(userId, code);
           insertStmt.run(userId, hash);
         }
 
         await interaction.reply({
-          content: `✅ 郵便番号を登録しました。（${zip5}）ハッシュ化して登録しているため、誰にもあなたの住所は確認できないようになっています。`,
+          content: `✅ 郵便番号を登録しました。（${zip5}）サーバー秘密鍵を使ったHMACで保存しているため、データベースだけでは住所を特定できないようになっています。`,
           flags: [MessageFlags.Ephemeral],
         });
       } catch (error) {

@@ -1,6 +1,8 @@
 import csv
 import io
 import json
+import os
+import tempfile
 import time
 import urllib.request
 import zipfile
@@ -79,8 +81,24 @@ def fetch_and_generate_mapping():
 
     print("4. JSONマスタファイルへの書き出し中...")
     output_filename = "dist/area_mapping.json"
-    with open(output_filename, "w", encoding="utf-8") as f:
-        json.dump(mapping_master, f, ensure_ascii=False, indent=2)
+    os.makedirs(os.path.dirname(output_filename), exist_ok=True)
+    # アトミック書き込み: 同一ディレクトリの一時ファイルへ書いてから rename する。
+    # 書き込み途中で落ちても、既存の area_mapping.json が壊れない。
+    fd, tmp_filename = tempfile.mkstemp(
+        dir=os.path.dirname(output_filename), suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(mapping_master, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_filename, output_filename)
+    except BaseException:
+        try:
+            os.unlink(tmp_filename)
+        except OSError:
+            pass
+        raise
 
     print(f"✨ すべての処理が完了しました！『{output_filename}』を確認してね。")
     print(f"登録された上5桁の総数: {len(mapping_master)} 件")

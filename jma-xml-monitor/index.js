@@ -120,6 +120,10 @@ async function parseAndSendDetail(detailUrl, title) {
     }
     const xmlText = await response.text();
     const detailObj = parser.parse(xmlText);
+    const head = detailObj.Report?.Head ?? {};
+    const eventId = head.EventID != null ? String(head.EventID) : null;
+    const infoType = head.InfoType != null ? String(head.InfoType) : null;
+    const serial = head.Serial != null ? String(head.Serial) : null;
 
     let rawRegions = [];
     let overallMaxInt = undefined;
@@ -143,8 +147,19 @@ async function parseAndSendDetail(detailUrl, title) {
       return true;
     }
 
-    // 抽出された地域が空なら、注意報のみだったか対象外なのでスルー
+    // 取消電文は地域が空でもBotへ送り、解除通知を1回だけ出させる
     if (rawRegions.length === 0) {
+      if (eventId && (infoType || "").includes("取消")) {
+        return await sendToBot({
+          type,
+          title: safeTitle,
+          regions: [],
+          status: infoType,
+          eventId,
+          infoType,
+          serial,
+        });
+      }
       return true;
     }
 
@@ -155,6 +170,17 @@ async function parseAndSendDetail(detailUrl, title) {
     });
 
     if (filteredRegions.length === 0) {
+      if (eventId && (infoType || "").includes("取消")) {
+        return await sendToBot({
+          type,
+          title: safeTitle,
+          regions: [],
+          status: infoType,
+          eventId,
+          infoType,
+          serial,
+        });
+      }
       return true;
     }
 
@@ -172,8 +198,11 @@ async function parseAndSendDetail(detailUrl, title) {
       type: type,
       title: safeTitle,
       regions: uniqueRegions,
-      status: "発表",
-      maxInt: overallMaxInt
+      status: infoType || "発表",
+      maxInt: overallMaxInt,
+      eventId,
+      infoType,
+      serial,
     };
 
     return await sendToBot(payload);
@@ -228,6 +257,7 @@ function extractWeatherWarningRegions(detailObj) {
             code: area.Code, // 7桁の市町村コードなど
             name: area.Name,
             status: statusName, // Bot側でそのまま表示に使える
+            kindStatus: kind.Status || "", // 発表 / 継続 / 解除
           });
           // 仙台市東部(0410001)のような分割市町村は、登録側の基本コード(0410000)でも照合できるよう追加
           const codeStr = String(area.Code || "");
@@ -236,6 +266,7 @@ function extractWeatherWarningRegions(detailObj) {
               code: codeStr.slice(0, 5) + "00",
               name: area.Name,
               status: statusName,
+              kindStatus: kind.Status || "",
               hidden: true, // 照合専用。表示には出さない
             });
           }

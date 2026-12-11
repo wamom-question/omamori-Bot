@@ -34,3 +34,10 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# runtime data (DB・生成マッピング。誤コミット防止)
+dist/
+
+# secrets
+.env.*
+!.env.example

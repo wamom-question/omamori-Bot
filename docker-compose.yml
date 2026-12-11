@@ -30,8 +30,8 @@ services:
     build: ./discord-bot
     container_name: discord-bot
     restart: unless-stopped
-    environment:
-      - DISCORD_BOT_TOKEN=(TOKEN)
+    env_file:
+      - .env
     volumes:
       - ./dist:/app/dist
     depends_on:
